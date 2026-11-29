@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { autoTagProfile, buildAutoTagMessages, expandNlSections } from '@/autoTag/prompt';
+import {
+  autoTagProfile,
+  buildAutoTagMessages,
+  buildPresetWorldInfoScanPrompts,
+  expandNlSections,
+} from '@/autoTag/prompt';
 import { prepareTargetText } from '@/autoTag/clean';
 import { buildSelectedTaskNote } from '@/autoTag/selective';
 import {
@@ -92,7 +97,7 @@ function context(): STContext {
 }
 
 describe('auto tag prompt', () => {
-  it('builds isolated single-paragraph targets without including sibling paragraphs or generated tags', async () => {
+  it.each(['independent', 'current-preset', 'named-preset'] as const)('isolates each paragraph and world-book scan in %s mode', async mode => {
     const ctx = context();
     ctx.chat[1].mes = '甲在卧室读书。\n<bbi_image>旧卧室 tag</bbi_image>\n乙在花园浇花。';
     const options = { ...settings.autoTag, minImages: 1, maxImages: 1 };
@@ -100,15 +105,19 @@ describe('auto tag prompt', () => {
       const target = prepareTargetText(text, []);
       const messages = await buildAutoTagMessages(
         ctx, 1, options, null, target, '【角色固定外貌库】甲：黑发；乙：白发',
-        buildSelectedTaskNote(target), autoTagProfile(), text,
+        buildSelectedTaskNote(target), autoTagProfile(), mode, text,
       );
-      const content = messages.at(-1)!.content;
+      const content = messages.map(message => message.content).join('\n');
       expect(content).toContain(`${text} ⟦P1⟧`);
       expect(content).not.toContain(other);
       expect(content).not.toContain('旧卧室 tag');
       expect(content).toContain('单段独立请求');
       expect(content).toContain('参考信息中的动作、事件和人物组合不得作为当前画面的新增内容');
       expect(content).toContain('甲：黑发；乙：白发');
+      const scan = buildPresetWorldInfoScanPrompts(ctx, 1, options.contextMessages, text);
+      expect(scan.at(-1)).toEqual({ role: 'assistant', content: text });
+      expect(scan.map(message => message.content).join('\n')).not.toContain(other);
+      expect(scan.map(message => message.content).join('\n')).not.toContain('旧卧室 tag');
     }
   });
 
@@ -118,7 +127,7 @@ describe('auto tag prompt', () => {
     const profile = { ...autoTagProfile(), comic };
     const messages = await buildAutoTagMessages(
       context(), 1, options, null, target, null,
-      buildSelectedTaskNote(target), profile, '选中的第一段\n选中的第二段',
+      buildSelectedTaskNote(target), profile, 'independent', '选中的第一段\n选中的第二段',
     );
     const contract = messages.find(message => message.role === 'system' && message.content.startsWith(comic ? '你是严谨的漫画分镜师' : '你是严谨的剧情画面规划'))!.content;
     expect(contract).toContain(comic ? '每段恰好生成一页漫画' : '每段各生成且只生成一张图片');
@@ -1338,5 +1347,55 @@ describe('NAI「生成自然语言」开关与渠道画幅锁', () => {
       state.preset.promptSetId = savedSet;
       state.restore();
     }
+  });
+
+  it('当前预设模式保留虚构创作免责前提，把生图规范与剧情归入 system，末尾只留精简 user 执行指令', async () => {
+    const ctx = context();
+    ctx.chat = [
+      { name: 'Char', is_user: false, is_system: false, mes: '之前 AI 楼' },
+      { name: 'User', is_user: true, is_system: false, mes: '中间用户楼' },
+      { name: 'Char', is_user: false, is_system: false, mes: '目标正文' },
+    ];
+    ctx.characterId = 0;
+    ctx.characters = [{ name: 'Char', avatar: 'char.png', description: '不应重复装配的角色卡' }];
+    const opts = options({ jailbreak: '不应出现的插件破限' });
+
+    const messages = await buildAutoTagMessages(
+      ctx,
+      2,
+      opts,
+      null,
+      undefined,
+      null,
+      '',
+      undefined,
+      'current-preset',
+    );
+    const prompt = messages.map(message => message.content).join('\n\n');
+    const lastMessage = messages[messages.length - 1];
+
+    expect(prompt).not.toContain('不应出现的插件破限');
+    expect(prompt).not.toContain('不应重复装配的角色卡');
+    expect(prompt).not.toContain('停止角色扮演');
+    expect(prompt).not.toContain('<blend>');
+    expect(prompt).toContain('COMPANION ILLUSTRATION METADATA MODE');
+    expect(prompt).toContain('完整沿用当前预设中的虚构创作身份');
+    expect(prompt).toContain('<readonly_story_source>');
+    expect(prompt).toContain('你是严谨的剧情画面规划与生图提示词编写员');
+    expect(prompt).toContain('之前 AI 楼');
+    expect(prompt).toContain('中间用户楼');
+    expect(prompt).toContain('目标正文 ⟦P1⟧');
+    expect(messages.slice(0, -1).every(m => m.role === 'system')).toBe(true);
+    expect(lastMessage.role).toBe('user');
+    expect(lastMessage.content).toContain('不续写故事');
+    expect(lastMessage.content).toContain('仅针对上方「目标正文」');
+    expect(lastMessage.content).toContain('"images"');
+
+    const wiPrompts = buildPresetWorldInfoScanPrompts(ctx, 2, opts.contextMessages);
+    expect(wiPrompts).toEqual([
+      { role: 'assistant', content: '之前 AI 楼' },
+      { role: 'user', content: '中间用户楼' },
+      { role: 'assistant', content: '目标正文' },
+    ]);
   });
 });

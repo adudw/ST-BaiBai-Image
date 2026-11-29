@@ -1,22 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { requestCompletion, requestViaMainApi } from '@/api/client';
+import { requestCompletion, requestViaMainApi, requestViaPreset } from '@/api/client';
+import { resolveTagGenSelection } from '@/autoTag/presetMode';
 import { readBookMemory } from '@/autoTag/bookMemory';
-import { autoTagProfile, buildAutoTagMessages } from '@/autoTag/prompt';
+import { autoTagProfile, buildAutoTagMessages, buildPresetWorldInfoScanPrompts } from '@/autoTag/prompt';
 import { cancelFloorTags, requestFloorTags, requestSelectedFloorTags, requestSlotTag } from '@/autoTag/runner';
 import { clearAutoGenerateFlags, consumeAutoGenerate } from '@/floor/autoGenerate';
 import { getTagGenChannel, settings } from '@/state/settings';
 import { getContext, type STContext } from '@/st/context';
 import { applyMessageText } from '@/st/messageEdit';
 
-vi.mock('@/api/client', () => ({ requestCompletion: vi.fn(), requestViaMainApi: vi.fn() }));
+vi.mock('@/api/client', () => ({ requestCompletion: vi.fn(), requestViaMainApi: vi.fn(), requestViaPreset: vi.fn() }));
 vi.mock('@/st/context', async importOriginal => ({
   ...await importOriginal<typeof import('@/st/context')>(),
   getContext: vi.fn(),
 }));
+vi.mock('@/autoTag/presetMode', () => ({ resolveTagGenSelection: vi.fn() }));
 vi.mock('@/autoTag/bookMemory', () => ({ readBookMemory: vi.fn().mockReturnValue(null) }));
 vi.mock('@/autoTag/prompt', () => ({
   autoTagProfile: vi.fn(),
   buildAutoTagMessages: vi.fn(),
+  buildPresetWorldInfoScanPrompts: vi.fn(),
 }));
 vi.mock('@/state/settings', async importOriginal => ({
   ...await importOriginal<typeof import('@/state/settings')>(),
@@ -49,9 +52,13 @@ describe('manual paragraph generation runner', () => {
     } as STContext;
     vi.mocked(getContext).mockReturnValue(ctx);
     vi.mocked(getTagGenChannel).mockReturnValue(null);
+    vi.mocked(resolveTagGenSelection).mockReturnValue({ mode: 'independent', removedPreset: '' });
     vi.mocked(autoTagProfile).mockReturnValue({ comic: false, naiCharPrompts: false, nl: false, lockedSize: null });
     vi.mocked(buildAutoTagMessages).mockImplementation(async (_ctx, _floor, _options, _memory, target) => [
       { role: 'user', content: target!.promptText },
+    ]);
+    vi.mocked(buildPresetWorldInfoScanPrompts).mockImplementation((_ctx, _floor, _count, text) => [
+      { role: 'assistant', content: text ?? 'whole floor' },
     ]);
     vi.stubGlobal('toastr', { success: vi.fn(), info: vi.fn(() => ({})), clear: vi.fn(), warning: vi.fn(), error: vi.fn() });
     vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -86,14 +93,14 @@ describe('manual paragraph generation runner', () => {
       null, expect.objectContaining({ segments: [
         { id: 'P1', sourceLine: 0, text: 'First' },
       ] }), null, expect.stringContaining('单段独立请求'),
-      expect.any(Object), 'First',
+      expect.any(Object), 'independent', 'First',
     );
     expect(buildAutoTagMessages).toHaveBeenNthCalledWith(2,
       ctx, 0, expect.objectContaining({ minImages: 1, maxImages: 1 }),
       null, expect.objectContaining({ segments: [
         { id: 'P1', sourceLine: 2, text: 'Last' },
       ] }), null, expect.stringContaining('单段独立请求'),
-      expect.any(Object), 'Last',
+      expect.any(Object), 'independent', 'Last',
     );
     expect(readBookMemory).toHaveBeenNthCalledWith(1, 0, 'First', 'User');
     expect(readBookMemory).toHaveBeenNthCalledWith(2, 0, 'Last', 'User');
@@ -183,6 +190,44 @@ describe('manual paragraph generation runner', () => {
     expect(ctx.chat[0].mes).toContain('Last\n<bbi_image>new last P1');
   });
 
+  it.each(['current-preset', 'named-preset'] as const)('preserves paragraph isolation, retry and partial success with %s', async mode => {
+    const presetName = mode === 'named-preset' ? '段落绘图预设' : undefined;
+    vi.mocked(resolveTagGenSelection).mockReturnValue({ mode, presetName, removedPreset: '' });
+    const channel = { id: 'preset-channel' } as NonNullable<ReturnType<typeof getTagGenChannel>>;
+    vi.mocked(getTagGenChannel).mockReturnValue(channel);
+    settings.autoTag.retryCount = 1;
+    responses = [response(['P1'], 'first success'), response([]), response([])];
+    vi.mocked(requestViaPreset).mockImplementation(async (_messages, options) => {
+      const raw = responses.shift()!;
+      options?.validate?.(raw);
+      return raw;
+    });
+    await requestSelectedFloorTags(0, [0, 2]);
+    expect(requestViaMainApi).not.toHaveBeenCalled();
+    expect(requestCompletion).not.toHaveBeenCalled();
+    expect(requestViaPreset).toHaveBeenCalledTimes(3);
+    expect(buildAutoTagMessages).toHaveBeenNthCalledWith(1,
+      ctx, 0, expect.objectContaining({ minImages: 1, maxImages: 1 }), null,
+      expect.objectContaining({ segments: [{ id: 'P1', sourceLine: 0, text: 'First' }] }),
+      null, expect.stringContaining('单段独立请求'), expect.any(Object), mode, 'First',
+    );
+    expect(buildPresetWorldInfoScanPrompts).toHaveBeenNthCalledWith(1, ctx, 0, settings.autoTag.contextMessages, 'First');
+    expect(buildPresetWorldInfoScanPrompts).toHaveBeenNthCalledWith(2, ctx, 0, settings.autoTag.contextMessages, 'Last');
+    expect(requestViaPreset).toHaveBeenNthCalledWith(1, [{ role: 'user', content: 'First ⟦P1⟧' }], expect.objectContaining({
+      presetName, channel, worldInfoScanPrompts: [{ role: 'assistant', content: 'First' }],
+    }));
+    for (const call of [2, 3]) {
+      expect(requestViaPreset).toHaveBeenNthCalledWith(call, [{ role: 'user', content: 'Last ⟦P1⟧' }], expect.objectContaining({
+        presetName, channel, worldInfoScanPrompts: [{ role: 'assistant', content: 'Last' }],
+      }));
+    }
+    expect(ctx.chat[0].mes).toContain('First\n<bbi_image>first success P1');
+    expect(ctx.chat[0].mes).toContain('keep middle');
+    expect(ctx.chat[0].mes).toContain('old last');
+    expect(consumeAutoGenerate('selected-test', 0, 0, 0)).toBe('force');
+    expect(consumeAutoGenerate('selected-test', 0, 0, 2)).toBeNull();
+  });
+
   it('requests one comic page per paragraph independently', async () => {
     vi.mocked(autoTagProfile).mockReturnValue({ comic: true, naiCharPrompts: false, nl: false, lockedSize: null });
     responses = ['first comic', 'last comic'].map(caption => JSON.stringify({ pages: [{
@@ -266,7 +311,7 @@ describe('manual paragraph generation runner', () => {
       expect.objectContaining({ segments: expect.arrayContaining([
         { id: 'P1', sourceLine: 0, text: 'First' },
         { id: 'P3', sourceLine: 2, text: 'Last' },
-      ]) }), null, '', expect.any(Object), undefined,
+      ]) }), null, '', expect.any(Object), 'independent', undefined,
     );
     expect(ctx.chat[0].mes).not.toContain('keep middle');
     expect(toastr.info).not.toHaveBeenCalled();
