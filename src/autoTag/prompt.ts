@@ -17,6 +17,7 @@ import {
   fetchWorldInfo,
 } from '@/autoTag/context';
 import type { BookMemoryContext } from '@/autoTag/bookMemory';
+import type { SelectedGenerationMode } from '@/autoTag/selective';
 import { isAiStoryMessage, isStoryMessage, type STContext } from '@/st/context';
 import type { AutoTagSettings } from '@/state/settings';
 import {
@@ -204,6 +205,8 @@ export async function buildAutoTagMessages(
   mode: 'independent' | 'current-preset' | 'named-preset' = 'independent',
   /** 选段生成时,世界书关键词也只扫描选中的目标段落。 */
   selectedFloorText?: string,
+  /** 合并模式把全部选段作为一个绘图单元,不再按段分别出图。 */
+  selectedMode: SelectedGenerationMode = 'per-paragraph',
 ): Promise<ChatMsg[]> {
   const target = context.chat[targetFloor];
   const preparedTarget =
@@ -307,8 +310,11 @@ export async function buildAutoTagMessages(
   const maxImages = Math.max(1, Math.floor(Number(options.maxImages)) || 1);
   const minImages = Math.min(maxImages, Math.max(0, Math.floor(Number(options.minImages)) || 0));
   const selectedParagraphs = selectedFloorText !== undefined;
+  const mergedParagraphs = selectedParagraphs && selectedMode === 'merged';
   const imageCountRule =
-    selectedParagraphs
+    mergedParagraphs
+      ? '2. 用户选择了“合并一张”，全部所选段落共同组成一个绘图单元，images 必须恰好一项，position 只能填 P1。只表现其中一个有代表性的可见瞬间，不按段落分别出图，不把先后动作或不同场景拼成分屏、多格或拼图，不重复绘制同一人物。此规则优先于自动选图、去重和张数范围规则。'
+      : selectedParagraphs
       ? `2. 用户手动选择了 ${preparedTarget.segments.length} 个段落，必须为每段各生成且只生成一张图片，images 恰好 ${preparedTarget.segments.length} 项。position 逐一覆盖 ${preparedTarget.segments.map(segment => segment.id).join('、')}，每个编号只能出现一次，不得返回空数组、跳段、合并或额外生成。每张图只表现对应段落的一个瞬间；即使相邻段落相似也不得省略。此规则优先于自动选图、去重和张数范围规则。`
       : minImages === 0
       ? `2. images 数量必须在 0～${maxImages} 之间。没有值得绘制的可见瞬间时可以返回空数组；不要为了接近上限而凑数。`
@@ -409,7 +415,7 @@ ${comicShape}
 
 规则：
 1. 先完成角色建档与变化检查，再分页；没有任何变化时 changes 返回空数组。
-${selectedParagraphs ? `2. 用户手动选择了 ${preparedTarget.segments.length} 个段落，每段恰好生成一页漫画，pages 恰好 ${preparedTarget.segments.length} 项，不得遗漏、合并段落或增加页数；每页只改编对应段落。此规则优先于自动精选、合并场景和页数规则。` : '2. 把目标正文改编成漫画，至少一页。漫画是精选改编，不是逐段图解：只画推动剧情的事件、情绪转折和最有画面感的瞬间；一句带过的过渡、来回重复的对话、纯心理和说明性文字直接略去，不必每段都有对应的格。每页 3～5 格，把选出的瞬间排进尽量少的页里：一楼正文通常 1～2 页就够，只有场景多次切换、剧情跨度很大时才多画几页，不要按段落或场景机械地一段一页。也不要把同一个瞬间拆成好几格凑数。pages 按剧情先后排列。'}
+${mergedParagraphs ? '2. 用户选择了“合并一张”，全部所选段落合计只生成一页漫画，pages 必须恰好一项，position 只能填 P1。只围绕所选素材中的同一场景编排分镜，不按段落分别出页，不增加页数。此规则优先于自动精选、合并场景和页数规则。' : selectedParagraphs ? `2. 用户手动选择了 ${preparedTarget.segments.length} 个段落，每段恰好生成一页漫画，pages 恰好 ${preparedTarget.segments.length} 项，不得遗漏、合并段落或增加页数；每页只改编对应段落。此规则优先于自动精选、合并场景和页数规则。` : '2. 把目标正文改编成漫画，至少一页。漫画是精选改编，不是逐段图解：只画推动剧情的事件、情绪转折和最有画面感的瞬间；一句带过的过渡、来回重复的对话、纯心理和说明性文字直接略去，不必每段都有对应的格。每页 3～5 格，把选出的瞬间排进尽量少的页里：一楼正文通常 1～2 页就够，只有场景多次切换、剧情跨度很大时才多画几页，不要按段落或场景机械地一段一页。也不要把同一个瞬间拆成好几格凑数。pages 按剧情先后排列。'}
 3. position 必须是“目标正文”段尾标出的 P编号（如 P3），表示把这一页插在该段之后；${selectedParagraphs ? `必须逐一覆盖 ${preparedTarget.segments.map(segment => segment.id).join('、')}，每个编号恰好一次，按段落顺序排列。` : '填这一页所画剧情的最后一段。几页可以共用同一个 position。'}不要返回此前上下文中的位置，也不要自行编造编号。
 4. 每页必须有 summary（整页共用的描述，字符串）和 items 数组。items 每项必须有 label、caption、bbox：label 只能是 character / object / text；text 项还必须有 text（画面里要出现的字）。bbox 是 [y0, x0, y1, x1]，取 0～1000 的整数，原点在页面左上角，y 向下、x 向右。不要写 tag、nl、negative、characters 键；任何文本里不得出现 <bbi_image>/<layout>/<type> 等标签。
 ${comicSizeRule}

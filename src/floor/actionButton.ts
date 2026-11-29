@@ -96,11 +96,11 @@ async function onSelectActivate(button: HTMLElement): Promise<void> {
     toastr.info('本楼没有可选择的剧情段落', '柏宝绘');
     return;
   }
-  const lines = await selectStorySegments(prepared.segments);
-  if (!lines?.length) return;
+  const selection = await selectStorySegments(prepared.segments);
+  if (!selection?.lines.length) return;
   setRunning(button, true);
   try {
-    await requestSelectedFloorTags(floor, lines);
+    await requestSelectedFloorTags(floor, selection.lines, selection.mode);
   } finally {
     setRunning(button, false);
   }

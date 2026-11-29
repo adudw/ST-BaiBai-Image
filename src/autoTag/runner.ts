@@ -6,7 +6,7 @@ import {
   resolveCharAnchors,
   type PositionedCharOp,
 } from '@/autoTag/charAnchors';
-import { prepareTargetText, type PreparedTargetText } from '@/autoTag/clean';
+import { prepareTargetText } from '@/autoTag/clean';
 import { resolveTagGenSelection } from '@/autoTag/presetMode';
 import { beginGeneration, clearGeneration, consumeGeneration } from '@/autoTag/generationGate';
 import { autoTagProfile, buildAutoTagMessages, buildPresetWorldInfoScanPrompts } from '@/autoTag/prompt';
@@ -14,9 +14,11 @@ import { rebaseImagePositions, type RebaseReport } from '@/autoTag/rebase';
 import { buildSlotTaskNote } from '@/autoTag/slotPlan';
 import {
   buildSelectedTaskNote,
+  buildSelectedTargets,
   parseSelectedImagePlan,
   replaceSelectedImageTags,
   selectedImageSequences,
+  type SelectedGenerationMode,
 } from '@/autoTag/selective';
 import {
   BBI_CHAR_EXTRA_KEY,
@@ -125,6 +127,7 @@ interface RunOptions {
   slot?: { seq: number };
   /** 手动选择的目标正文物理行(基于剔除所有旧 tag 后的正文)。 */
   selectedLines?: number[];
+  selectedMode?: SelectedGenerationMode;
 }
 
 /** 放弃写入的用户可读原因。文本变化已不在其中——那是正常情况,会 rebase 后照常写入。 */
@@ -251,6 +254,8 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
   }
   const rawSource = message.mes;
   const selective = Array.isArray(opts.selectedLines) && opts.selectedLines.length > 0;
+  const selectedMode = opts.selectedMode ?? 'per-paragraph';
+  const mergedSelection = selective && selectedMode === 'merged';
   const slot = opts.slot;
   // 单槽重写的目标:开跑时快照第 seq 条 tag 的原文,写回前用它确认 seq 指的还是同一条
   // (同提示词编辑弹窗的纪律)。正文这会儿已经没这条 tag = 期间被删/换 swipe,直接放弃。
@@ -369,13 +374,10 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
     const usePreset = tagGenMode !== 'independent';
     const presetName = selection.presetName;
     const channel = getTagGenChannel();
-    // 每段使用全新的消息列表,正文只含自身,不把其它选段或已生成的 tag 带进下一次请求。
+    // 默认逐段独立请求;合并模式把所选素材作为一个单元,固定生成一张。
     // P1 是每次请求内部唯一合法位置;最终由程序绑定回原段落,不让模型跨段分配。
-    const targets: PreparedTargetText[] = selective
-      ? selectedSegments.map(segment => ({
-          segments: [{ ...segment, id: 'P1' }],
-          promptText: `${segment.text} ⟦P1⟧`,
-        }))
+    const targets = selective
+      ? buildSelectedTargets(selectedSegments, selectedMode)
       : [preparedTarget];
     // 失败重试:请求异常与「返回无法解析/校验不通过」都视为可重试的异常(后者常见于模型没遵守协议);
     // 中止信号立即收手,不消耗重试。parseImagePlan 对坏输出抛错,「无画面」则是正常返回空数组。
@@ -394,7 +396,9 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       try {
         if (selective) {
           clearProgress();
-          progressToast = toastr.info(`正在分析第 ${taskIndex + 1} / ${targets.length} 段`, '柏宝绘 · 按段落出图', {
+          progressToast = toastr.info(mergedSelection
+            ? `正在将所选 ${selectedSegments.length} 段合并为一张图片`
+            : `正在分析第 ${taskIndex + 1} / ${targets.length} 段`, '柏宝绘 · 按段落出图', {
             timeOut: 0, extendedTimeOut: 0, closeButton: true,
           });
         }
@@ -410,10 +414,11 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
           memory,
           target,
           anchors.text,
-          slot ? buildSlotTaskNote(rawSource, slot.seq) : selective ? buildSelectedTaskNote(target) : '',
+          slot ? buildSlotTaskNote(rawSource, slot.seq) : selective ? buildSelectedTaskNote(target, selectedMode) : '',
           profile,
           tagGenMode,
           selective ? target.segments[0].text : undefined,
+          selectedMode,
         );
         const wiScanPrompts = usePreset
           ? buildPresetWorldInfoScanPrompts(
@@ -459,7 +464,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
             const source = slot
               ? `重写提示词(第 ${floor} 楼 · 第 ${slot.seq + 1} 张${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
               : selective
-                ? `选段生成 tag(第 ${floor} 楼 · 第 ${taskIndex + 1}/${targets.length} 段${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
+                ? `${mergedSelection ? '合并选段生成 tag' : '选段生成 tag'}(第 ${floor} 楼 · ${mergedSelection ? `${selectedSegments.length} 段合并一张` : `第 ${taskIndex + 1}/${targets.length} 段`}${retries > 0 ? ` · 第 ${attempt + 1} 次` : ''})`
                 : retries > 0
                 ? `自动 tag(第 ${floor} 楼 · 第 ${attempt + 1} 次)`
                 : `自动 tag(第 ${floor} 楼)`;
@@ -509,7 +514,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       }
       if (taskPlan) {
         if (selective) {
-          const segment = selectedSegments[taskIndex];
+          const segment = mergedSelection ? selectedSegments[selectedSegments.length - 1] : selectedSegments[taskIndex];
           const image = { ...taskPlan.images[0], position: segment.id, sourceLine: segment.sourceLine };
           plan ??= { images: [], changes: [] };
           plan.images.push(image);
@@ -526,7 +531,7 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       // 重试耗尽:允许同一正文在后续重新渲染后再试
       processed.delete(identity);
       toastr.error(
-        `${selective ? `所选 ${targets.length} 段均生成失败，原 tag 已保留。` : ''}${lastError}${retries > 0 ? `(已自动重试 ${retries} 次)` : ''}`,
+        `${selective ? `所选 ${selectedSegments.length} 段${mergedSelection ? '合并' : '均'}生成失败，原 tag 已保留。` : ''}${lastError}${retries > 0 ? `(已自动重试 ${retries} 次)` : ''}`,
         selective ? '柏宝绘选段生成失败' : '柏宝绘自动 tag 失败',
       );
       return;
@@ -665,23 +670,27 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
         const rebased = rebaseImagePositions(
           base,
           preparedTarget.segments,
-          plan.images,
+          mergedSelection
+            ? selectedSegments.map(segment => ({ ...plan.images[0], position: segment.id, sourceLine: segment.sourceLine }))
+            : plan.images,
           settings.excludes.customStripTags,
         );
         if (!rebased) return null;
         rebaseNote = describeRebase(rebased.report);
         if (selective) {
-          // Only successful paragraphs get new images; failed paragraphs keep their old tags.
-          // If a paragraph disappeared or multiple paragraphs merged, preserve the old tags.
+          // Only successful selections have old tags replaced. Track every source paragraph
+          // for a combined image, and abandon cleanup if any disappeared or collapsed.
           const currentSelectedLines = new Set(rebased.images.map(image => image.sourceLine));
-          if (rebased.report.drifted || currentSelectedLines.size !== plan.images.length) return null;
+          if (rebased.report.drifted || currentSelectedLines.size !== (mergedSelection ? selectedSegments.length : plan.images.length)) return null;
+          // 合并模式需定位所有所选段落以清理旧 tag,但只在最后一段插入一张新图。
+          const newImages = mergedSelection ? [rebased.images[rebased.images.length - 1]] : rebased.images;
           // Mark only the final indexes, after rebasing and accounting for retained tags.
           // Explicit paragraph generation must draw even if automatic drawing is disabled.
-          markedSequenceIndexes = selectedImageSequences(currentText, currentSelectedLines, rebased.images);
+          markedSequenceIndexes = selectedImageSequences(currentText, currentSelectedLines, newImages);
           for (const seq of markedSequenceIndexes) {
             markForAutoGenerate(chatId, floor, markSwipeId, seq, 'force');
           }
-          return replaceSelectedImageTags(currentText, currentSelectedLines, rebased.images);
+          return replaceSelectedImageTags(currentText, currentSelectedLines, newImages);
         }
         return injectImageTags(base, rebased.images);
       },
@@ -703,6 +712,10 @@ async function runForFloor(floor: number, opts: RunOptions = {}): Promise<void> 
       }
       recomputeCharTags();
       if (rebaseNote) console.info(`[柏宝绘] 第 ${floor} 楼 tag 位置重定位:${rebaseNote}`);
+      if (mergedSelection) {
+        toastr.success(`已将所选 ${selectedSegments.length} 段合并为${profile.comic ? '一页漫画' : '一组 tag'}，正在生成一张图片`, '柏宝绘');
+        return;
+      }
       if (failedParagraphs.length) {
         toastr.warning(
           `已为 ${plan.images.length} 段更新 tag，正在出图；所选第 ${failedParagraphs.join('、')} 段生成失败，原 tag 已保留`,
@@ -787,8 +800,12 @@ export async function requestFloorTags(floor: number, opts: { replace?: boolean 
 }
 
 /** 只基于用户勾选的段落重新生成,并保留其它段落上已有的 tag。 */
-export async function requestSelectedFloorTags(floor: number, lines: number[]): Promise<void> {
-  await runForFloor(floor, { manual: true, selectedLines: [...new Set(lines)] });
+export async function requestSelectedFloorTags(
+  floor: number,
+  lines: number[],
+  mode: SelectedGenerationMode = 'per-paragraph',
+): Promise<void> {
+  await runForFloor(floor, { manual: true, selectedLines: [...new Set(lines)], selectedMode: mode });
 }
 
 /**

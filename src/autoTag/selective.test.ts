@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { prepareTargetText } from '@/autoTag/clean';
-import { buildSelectedTaskNote, parseSelectedImagePlan, replaceSelectedImageTags, selectedImageSequences } from '@/autoTag/selective';
+import { buildSelectedTargets, buildSelectedTaskNote, parseSelectedImagePlan, replaceSelectedImageTags, selectedImageSequences } from '@/autoTag/selective';
 import type { ImageInsertion } from '@/autoTag/protocol';
 
 const image = (sourceLine: number, tag: string): ImageInsertion => ({
@@ -11,6 +11,38 @@ const image = (sourceLine: number, tag: string): ImageInsertion => ({
   negative: '',
   characters: [],
   size: 'portrait',
+});
+
+describe('combined paragraph image', () => {
+  const segments = [
+    { id: 'P2', sourceLine: 2, text: '她推开门。' },
+    { id: 'P5', sourceLine: 7, text: '她坐在窗边。' },
+  ];
+
+  it('defaults to isolated requests and preserves each source line', () => {
+    expect(buildSelectedTargets(segments).map(target => target.segments)).toEqual([
+      [{ ...segments[0], id: 'P1' }], [{ ...segments[1], id: 'P1' }],
+    ]);
+  });
+
+  it('combines only the selected text in order and anchors one result to the last selection', () => {
+    const targets = buildSelectedTargets(segments, 'merged');
+    expect(targets).toEqual([{
+      segments: [{ id: 'P1', sourceLine: 7, text: '她推开门。\n\n她坐在窗边。' }],
+      promptText: '她推开门。\n\n她坐在窗边。 ⟦P1⟧',
+    }]);
+    const note = buildSelectedTaskNote(targets[0], 'merged');
+    expect(note).toContain('合计只生成一张图片');
+    expect(note).toContain('changes 返回空数组');
+    expect(note).not.toContain('每段必须且只能');
+  });
+
+  it('replaces the selected tags with one image and preserves an intervening unselected tag', () => {
+    const source = 'First\n<bbi_image>old first</bbi_image>\nMiddle\n<bbi_image>keep</bbi_image>\nLast\n<bbi_image>old last</bbi_image>';
+    const next = replaceSelectedImageTags(source, new Set([0, 2]), [image(2, 'combined')]);
+    expect(next).toBe('First\nMiddle\n<bbi_image>keep</bbi_image>\nLast\n<bbi_image>combined<size>portrait</size></bbi_image>');
+    expect(selectedImageSequences(source, new Set([0, 2]), [image(2, 'combined')])).toEqual([1]);
+  });
 });
 
 describe('one image per selected paragraph', () => {

@@ -1,34 +1,24 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { ref } from 'vue';
 import ModalMask from '@/components/ModalMask.vue';
+import type { StorySegmentSelection } from '@/autoTag/selective';
+import { useSegmentSelection } from '@/floor/segmentSelection';
 
 const props = defineProps<{
   segments: Array<{ sourceLine: number; text: string }>;
 }>();
 
 const emit = defineEmits<{
-  (e: 'confirm', lines: number[]): void;
+  (e: 'confirm', selection: StorySegmentSelection): void;
   (e: 'cancel'): void;
 }>();
 
 const open = ref(false);
-const selected = ref(new Set<number>());
-const count = computed(() => selected.value.size);
-
-function toggle(sourceLine: number): void {
-  const next = new Set(selected.value);
-  if (next.has(sourceLine)) next.delete(sourceLine);
-  else next.add(sourceLine);
-  selected.value = next;
-}
-
-function setAll(checked: boolean): void {
-  selected.value = checked ? new Set(props.segments.map(segment => segment.sourceLine)) : new Set();
-}
+const { selected, mode, count, imageCount, toggle, setAll, selection } = useSegmentSelection(props.segments);
 
 function confirm(): void {
-  if (!selected.value.size) return;
-  emit('confirm', [...selected.value].sort((a, b) => a - b));
+  const result = selection();
+  if (result) emit('confirm', result);
 }
 
 requestAnimationFrame(() => { open.value = true; });
@@ -41,13 +31,21 @@ requestAnimationFrame(() => { open.value = true; });
         <span class="bbi-modal-title">选择剧情段落</span>
         <button class="bbi-icon-mini" type="button" aria-label="关闭" @click="emit('cancel')">×</button>
       </header>
-      <p class="bbi-select-segments__hint">
+      <fieldset class="bbi-select-segments__mode">
+        <legend>生成方式</legend>
+        <label><input v-model="mode" type="radio" name="bbi-segment-mode" value="per-paragraph">每段一张</label>
+        <label><input v-model="mode" type="radio" name="bbi-segment-mode" value="merged">合并一张</label>
+      </fieldset>
+      <p v-if="mode === 'per-paragraph'" class="bbi-select-segments__hint">
         每段单独分析，固定生成一张图片，不使用设置里的最少／最多张数。成功段落替换旧 tag 并出图；失败段落保留旧 tag，未选段落保持原样。
+      </p>
+      <p v-else class="bbi-select-segments__hint">
+        所选段落共同生成一张图片，只表现一个瞬间，不使用设置里的最少／最多张数。成功后替换所选段落的旧 tag，图片放在最后一个所选段落后；失败保留旧 tag，未选段落保持原样。漫画模式合并为一页。
       </p>
       <div class="bbi-select-segments__tools">
         <button class="bbi-btn" type="button" @click="setAll(true)">全选</button>
         <button class="bbi-btn" type="button" @click="setAll(false)">清空</button>
-        <span>已选 {{ count }} / {{ segments.length }} 段 · 生成 {{ count }} 张</span>
+        <span aria-live="polite">已选 {{ count }} / {{ segments.length }} 段 · 生成 {{ imageCount }} 张</span>
       </div>
       <div class="bbi-select-segments__list">
         <label v-for="(segment, index) in segments" :key="segment.sourceLine" class="bbi-select-segments__item">
@@ -64,7 +62,7 @@ requestAnimationFrame(() => { open.value = true; });
         <span class="bbi-modal-foot-spacer"></span>
         <button class="bbi-btn" type="button" @click="emit('cancel')">取消</button>
         <button class="bbi-btn bbi-btn-primary" type="button" :disabled="!count" @click="confirm">
-          生成 {{ count }} 张图片
+          {{ mode === 'merged' ? '合并生成' : '生成' }} {{ imageCount }} 张图片
         </button>
       </footer>
     </section>
@@ -84,6 +82,20 @@ requestAnimationFrame(() => { open.value = true; });
   font-size: 13px;
   line-height: 1.6;
 }
+.bbi-select-segments__mode {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border: 1px solid var(--bbi-line);
+  border-radius: var(--bbi-radius-sm);
+  color: var(--bbi-ink);
+  font-size: 13px;
+}
+.bbi-select-segments__mode legend { color: var(--bbi-ink-soft); }
+.bbi-select-segments__mode label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.bbi-select-segments__mode input { margin: 0; accent-color: var(--bbi-accent); }
 .bbi-select-segments__tools {
   display: flex;
   align-items: center;

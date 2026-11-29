@@ -7,7 +7,7 @@ import {
   expandNlSections,
 } from '@/autoTag/prompt';
 import { prepareTargetText } from '@/autoTag/clean';
-import { buildSelectedTaskNote } from '@/autoTag/selective';
+import { buildSelectedTaskNote, buildSelectedTargets } from '@/autoTag/selective';
 import {
   activeComfyPreset,
   activeNaiPlan,
@@ -97,6 +97,27 @@ function context(): STContext {
 }
 
 describe('auto tag prompt', () => {
+  it.each([
+    ['independent', false], ['current-preset', false], ['named-preset', false], ['independent', true],
+  ] as const)('requires one combined image without per-paragraph instructions (%s, comic=%s)', async (mode, comic) => {
+    const [target] = buildSelectedTargets(prepareTargetText('她推开门。\n她坐在窗边。', []).segments, 'merged');
+    const options = { ...settings.autoTag, minImages: 3, maxImages: 5 };
+    const messages = await buildAutoTagMessages(
+      context(), 1, options, null, target, null, buildSelectedTaskNote(target, 'merged'),
+      { ...autoTagProfile(), comic }, mode, target.segments[0].text, 'merged',
+    );
+    const content = messages.map(message => message.content).join('\n');
+    expect(content).toContain('她推开门。\n\n她坐在窗边。 ⟦P1⟧');
+    expect(content).toContain(comic ? 'pages 必须恰好一项' : 'images 必须恰好一项');
+    expect(content).toContain('position 只能填 P1');
+    expect(content).not.toContain('每段各生成且只生成');
+    expect(content).not.toContain('每段恰好生成一页漫画');
+    expect(content).not.toContain('images 数量必须在 3～5');
+    expect(content).not.toContain('目标第一行');
+    expect(content).not.toContain('目标第三行');
+    expect(options).toMatchObject({ minImages: 3, maxImages: 5 });
+  });
+
   it.each(['independent', 'current-preset', 'named-preset'] as const)('isolates each paragraph and world-book scan in %s mode', async mode => {
     const ctx = context();
     ctx.chat[1].mes = '甲在卧室读书。\n<bbi_image>旧卧室 tag</bbi_image>\n乙在花园浇花。';
